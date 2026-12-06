@@ -5,6 +5,8 @@
 #[cfg(target_env = "musl")]
 extern crate libmimalloc_sys as _;
 
+mod host_key;
+
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -27,11 +29,13 @@ use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use cron::Schedule;
 use filetime::FileTime;
 use log::{error, info, warn};
-use ssh2::{FileStat, Session, Sftp};
+use ssh2::{FileStat, MethodType, Session, Sftp};
 use tar::{Archive, Builder, EntryType, Header, HeaderMode};
 use url::Url;
 use walkdir::WalkDir;
 use xz2::{read::XzDecoder, write::XzEncoder};
+
+use crate::host_key::{Rejection, TrustedKeys};
 
 const DEFAULT_VOLUMES_ROOT: &str = "/volumes";
 const DEFAULT_LOCAL_STORAGE_ROOT: &str = "/backups";
@@ -39,6 +43,7 @@ const DEFAULT_BACKUP_CRON: &str = "0 1 * * *";
 const DEFAULT_SFTP_PASSWORD_FILE: &str = "/run/secrets/SFTP_PASSWORD";
 const DEFAULT_SFTP_PRIVATE_KEY_FILE: &str = "/run/secrets/SFTP_PRIVATE_KEY";
 const DEFAULT_SFTP_PRIVATE_KEY_PASSPHRASE_FILE: &str = "/run/secrets/SFTP_PRIVATE_KEY_PASSPHRASE";
+const DEFAULT_SFTP_HOST_KEY_FILE: &str = "/run/secrets/SFTP_HOST_KEY";
 const DEFAULT_SCRATCH_DIR: &str = "/scratch";
 /// Buffer between the archive encoder and storage. Large writes let libssh2
 /// pipeline many SFTP packets per round trip instead of waiting for an ack
@@ -99,6 +104,21 @@ struct Cli {
         default_value = DEFAULT_SFTP_PRIVATE_KEY_PASSPHRASE_FILE
     )]
     sftp_private_key_passphrase_file: PathBuf,
+
+    /// The SFTP server's public host key (`ssh-ed25519 AAAA...`) or its `SHA256:` fingerprint, one per line.
+    #[arg(long, env = "SFTP_HOST_KEY")]
+    sftp_host_key: Option<String>,
+
+    #[arg(
+        long,
+        env = "SFTP_HOST_KEY_FILE",
+        default_value = DEFAULT_SFTP_HOST_KEY_FILE
+    )]
+    sftp_host_key_file: PathBuf,
+
+    /// An OpenSSH `known_hosts` file listing the SFTP server's host key.
+    #[arg(long, env = "SFTP_KNOWN_HOSTS_FILE")]
+    sftp_known_hosts_file: Option<PathBuf>,
 
     /// Archive compression for new backups. Restores detect it from the file extension.
     #[arg(long, env = "COMPRESSION", default_value = "zstd")]
@@ -508,18 +528,11 @@ struct SftpStorage {
 
 impl SftpStorage {
     fn connect(config: &Cli) -> Result<Self> {
-        let url = config
-            .sftp_url
-            .as_ref()
-            .context("SFTP_URL is required when STORAGE_DRIVER=sftp")?;
-        let parsed = Url::parse(url).context("failed to parse SFTP_URL")?;
-        if parsed.scheme() != "ssh" && parsed.scheme() != "sftp" {
-            bail!("SFTP_URL must use ssh:// or sftp://");
-        }
-
+        let parsed = sftp_url(config)?;
         let host = sftp_host(&parsed)?;
         let host = host.as_str();
         let port = parsed.port().unwrap_or(22);
+        let trusted_keys = trusted_host_keys(config, host, port)?;
         let username = if parsed.username().is_empty() {
             env::var("USER").unwrap_or_else(|_| "backup".to_owned())
         } else {
@@ -531,7 +544,23 @@ impl SftpStorage {
             .with_context(|| format!("failed to connect to {host}:{port}"))?;
         let mut session = Session::new().context("failed to create SSH session")?;
         session.set_tcp_stream(tcp);
+        // Ask for a key of a type that is trusted, rather than one of the server's other keys.
+        if let Some(algorithms) = trusted_keys.algorithms() {
+            let supported = session
+                .supported_algs(MethodType::HostKey)
+                .context("failed to list the supported host key algorithms")?;
+            let preferred: Vec<&str> = supported
+                .into_iter()
+                .filter(|algorithm| algorithms.contains(algorithm))
+                .collect();
+            if !preferred.is_empty() {
+                session
+                    .method_pref(MethodType::HostKey, &preferred.join(","))
+                    .context("failed to set the host key algorithms")?;
+            }
+        }
         session.handshake().context("SSH handshake failed")?;
+        verify_host_key(&session, &trusted_keys, host, port)?;
 
         let password = secret_value(config.sftp_password.as_ref(), &config.sftp_password_file)?;
         let private_key = secret_value(
@@ -732,6 +761,11 @@ fn validate_config(config: &Cli) -> Result<()> {
                 config.compression
             );
         }
+    }
+    // Refuse to start without a trusted host key, rather than fail at the first scheduled backup.
+    if matches!(config.storage_driver, StorageDriverKind::Sftp) {
+        let parsed = sftp_url(config)?;
+        trusted_host_keys(config, &sftp_host(&parsed)?, parsed.port().unwrap_or(22))?;
     }
     Ok(())
 }
@@ -1937,6 +1971,67 @@ fn parse_size(value: &str) -> Result<u64, String> {
     number
         .checked_mul(multiplier)
         .ok_or_else(|| "size is too large".to_owned())
+}
+
+fn sftp_url(config: &Cli) -> Result<Url> {
+    let url = config
+        .sftp_url
+        .as_ref()
+        .context("SFTP_URL is required when STORAGE_DRIVER=sftp")?;
+    let parsed = Url::parse(url).context("failed to parse SFTP_URL")?;
+    if parsed.scheme() != "ssh" && parsed.scheme() != "sftp" {
+        bail!("SFTP_URL must use ssh:// or sftp://");
+    }
+    Ok(parsed)
+}
+
+/// The host keys the configuration trusts for the SFTP server. Fails when none is configured.
+fn trusted_host_keys(config: &Cli, host: &str, port: u16) -> Result<TrustedKeys> {
+    let host_keys = secret_value(config.sftp_host_key.as_ref(), &config.sftp_host_key_file)?;
+    let known_hosts = config
+        .sftp_known_hosts_file
+        .as_ref()
+        .map(|path| {
+            fs::read_to_string(path)
+                .with_context(|| format!("failed to read SFTP_KNOWN_HOSTS_FILE {}", path.display()))
+        })
+        .transpose()?;
+    TrustedKeys::load(host_keys.as_deref(), known_hosts.as_deref(), host, port)
+}
+
+/// Checks the host key the server presented in the handshake, before any credential is sent to it.
+fn verify_host_key(session: &Session, trusted: &TrustedKeys, host: &str, port: u16) -> Result<()> {
+    let (offered, _) = session
+        .host_key()
+        .context("the SFTP server presented no host key")?;
+    let key_type = host_key::blob_key_type(offered).unwrap_or("unknown");
+    let fingerprint = host_key::fingerprint(offered);
+    match trusted.verify(offered) {
+        Ok(()) => {
+            info!(
+                "SFTP server {host}:{port} presented the trusted host key {key_type} {fingerprint}"
+            );
+            Ok(())
+        }
+        Err(Rejection::Revoked) => bail!(
+            "host key verification failed: the SFTP server {host}:{port} presented the {key_type} key \
+             {fingerprint}, which is revoked in SFTP_KNOWN_HOSTS_FILE"
+        ),
+        Err(Rejection::Unknown) => {
+            // Without public keys the server can't be asked for a key of a particular type.
+            let hint = if trusted.algorithms().is_none() {
+                ". If the trusted fingerprint is of another of the server's keys, trust that key's public key \
+                 instead, so the server is asked for a key of its type"
+            } else {
+                ""
+            };
+            bail!(
+                "host key verification failed: the SFTP server {host}:{port} presented the {key_type} key \
+                 {fingerprint}, which is not a trusted key ({trusted}). Either the server's key changed or \
+                 something between here and the server is impersonating it; nothing was sent to it{hint}"
+            )
+        }
+    }
 }
 
 /// The host of `SFTP_URL` as a name to connect to: an IPv6 address without the brackets the URL needs around it.
