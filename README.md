@@ -23,6 +23,8 @@ Before it authenticates, the tool checks the server's host key, so a machine tha
 
 To get the key, run `ssh-keyscan -p <port> <host>`, and before trusting what it prints, compare its fingerprints (`ssh-keygen -lf <file>`) with the server's own (for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server) over a channel you trust.
 
+`SFTP_HOST_KEY_CHECK=false` turns the check off: any host key is accepted. **Anything that can intercept the connection can then pose as the server, receive every backup, and hand forged archives to restores.** Use it only where that path can't be tampered with, and only until the key is pinned: every connection logs a warning with the fingerprint of the key the server presented. It can't be combined with a configured key.
+
 SFTP backups stream the compressed tar directly into the remote SFTP file. The archive is not created on local disk first.
 
 Both storage drivers create missing destination directories recursively when writing archives, including per-volume directories.
@@ -113,6 +115,7 @@ Every option can be supplied as a CLI flag or environment variable. Command-spec
 | `--sftp-host-key` | `SFTP_HOST_KEY` | unset | The SFTP server's public host key (`ssh-ed25519 AAAA...`) or its `SHA256:` fingerprint, one per line. The server must present one of them. See [Storage](#storage). |
 | `--sftp-host-key-file` | `SFTP_HOST_KEY_FILE` | `/run/secrets/SFTP_HOST_KEY` | File containing `SFTP_HOST_KEY`, such as the server's `ssh_host_ed25519_key.pub`. |
 | `--sftp-known-hosts-file` | `SFTP_KNOWN_HOSTS_FILE` | unset | OpenSSH `known_hosts` file whose keys for the SFTP server are trusted. With neither this nor `SFTP_HOST_KEY`, the `sftp` driver refuses to start. |
+| `--sftp-host-key-check` | `SFTP_HOST_KEY_CHECK` | `true` | `true` or `false`. **`false` accepts any host key, so anything that intercepts the connection can pose as the SFTP server**; each connection then logs a warning with the server's key fingerprint. Not allowed together with a configured host key. |
 | `--compression` | `COMPRESSION` | `zstd` | `zstd` or `xz` for new archives. Restores pick the decoder from the archive extension, so existing `.tar.xz` archives stay restorable and count toward retention. See [Compression](#compression). |
 | `--compression-level` | `COMPRESSION_LEVEL` | `3` (zstd), `6` (xz) | Compression level: 1-22 for zstd, 0-9 for xz. |
 | `--retention-policy` | `RETENTION_POLICY` | `count` | `count` or `size`. |

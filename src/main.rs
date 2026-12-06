@@ -35,7 +35,7 @@ use url::Url;
 use walkdir::WalkDir;
 use xz2::{read::XzDecoder, write::XzEncoder};
 
-use crate::host_key::{Rejection, TrustedKeys};
+use crate::host_key::{HostKeyCheck, Rejection, TrustedKeys};
 
 const DEFAULT_VOLUMES_ROOT: &str = "/volumes";
 const DEFAULT_LOCAL_STORAGE_ROOT: &str = "/backups";
@@ -119,6 +119,16 @@ struct Cli {
     /// An OpenSSH `known_hosts` file listing the SFTP server's host key.
     #[arg(long, env = "SFTP_KNOWN_HOSTS_FILE")]
     sftp_known_hosts_file: Option<PathBuf>,
+
+    /// `false` accepts any SFTP host key without verifying it: anything that intercepts the connection can then
+    /// pose as the server. Only `true` or `false`.
+    #[arg(
+        long,
+        env = "SFTP_HOST_KEY_CHECK",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    sftp_host_key_check: bool,
 
     /// Archive compression for new backups. Restores detect it from the file extension.
     #[arg(long, env = "COMPRESSION", default_value = "zstd")]
@@ -532,7 +542,7 @@ impl SftpStorage {
         let host = sftp_host(&parsed)?;
         let host = host.as_str();
         let port = parsed.port().unwrap_or(22);
-        let trusted_keys = trusted_host_keys(config, host, port)?;
+        let host_key_check = host_key_check(config, host, port)?;
         let username = if parsed.username().is_empty() {
             env::var("USER").unwrap_or_else(|_| "backup".to_owned())
         } else {
@@ -545,7 +555,9 @@ impl SftpStorage {
         let mut session = Session::new().context("failed to create SSH session")?;
         session.set_tcp_stream(tcp);
         // Ask for a key of a type that is trusted, rather than one of the server's other keys.
-        if let Some(algorithms) = trusted_keys.algorithms() {
+        if let HostKeyCheck::Verify(trusted_keys) = &host_key_check
+            && let Some(algorithms) = trusted_keys.algorithms()
+        {
             let supported = session
                 .supported_algs(MethodType::HostKey)
                 .context("failed to list the supported host key algorithms")?;
@@ -560,7 +572,7 @@ impl SftpStorage {
             }
         }
         session.handshake().context("SSH handshake failed")?;
-        verify_host_key(&session, &trusted_keys, host, port)?;
+        verify_host_key(&session, &host_key_check, host, port)?;
 
         let password = secret_value(config.sftp_password.as_ref(), &config.sftp_password_file)?;
         let private_key = secret_value(
@@ -765,7 +777,7 @@ fn validate_config(config: &Cli) -> Result<()> {
     // Refuse to start without a trusted host key, rather than fail at the first scheduled backup.
     if matches!(config.storage_driver, StorageDriverKind::Sftp) {
         let parsed = sftp_url(config)?;
-        trusted_host_keys(config, &sftp_host(&parsed)?, parsed.port().unwrap_or(22))?;
+        host_key_check(config, &sftp_host(&parsed)?, parsed.port().unwrap_or(22))?;
     }
     Ok(())
 }
@@ -1985,8 +1997,9 @@ fn sftp_url(config: &Cli) -> Result<Url> {
     Ok(parsed)
 }
 
-/// The host keys the configuration trusts for the SFTP server. Fails when none is configured.
-fn trusted_host_keys(config: &Cli, host: &str, port: u16) -> Result<TrustedKeys> {
+/// How the SFTP server's host key is checked: against the keys the configuration trusts, unless the check is
+/// disabled. Fails when neither is configured, or both.
+fn host_key_check(config: &Cli, host: &str, port: u16) -> Result<HostKeyCheck> {
     let host_keys = secret_value(config.sftp_host_key.as_ref(), &config.sftp_host_key_file)?;
     let known_hosts = config
         .sftp_known_hosts_file
@@ -1996,16 +2009,33 @@ fn trusted_host_keys(config: &Cli, host: &str, port: u16) -> Result<TrustedKeys>
                 .with_context(|| format!("failed to read SFTP_KNOWN_HOSTS_FILE {}", path.display()))
         })
         .transpose()?;
-    TrustedKeys::load(host_keys.as_deref(), known_hosts.as_deref(), host, port)
+    HostKeyCheck::load(
+        config.sftp_host_key_check,
+        host_keys.as_deref(),
+        known_hosts.as_deref(),
+        host,
+        port,
+    )
 }
 
 /// Checks the host key the server presented in the handshake, before any credential is sent to it.
-fn verify_host_key(session: &Session, trusted: &TrustedKeys, host: &str, port: u16) -> Result<()> {
+fn verify_host_key(session: &Session, check: &HostKeyCheck, host: &str, port: u16) -> Result<()> {
     let (offered, _) = session
         .host_key()
         .context("the SFTP server presented no host key")?;
     let key_type = host_key::blob_key_type(offered).unwrap_or("unknown");
     let fingerprint = host_key::fingerprint(offered);
+    let trusted: &TrustedKeys = match check {
+        HostKeyCheck::Verify(trusted) => trusted,
+        HostKeyCheck::Disabled => {
+            warn!(
+                "SFTP_HOST_KEY_CHECK=false: the host key of the SFTP server {host}:{port} is not verified, so \
+                 anything that intercepts the connection can pose as the server. It presented the {key_type} key \
+                 {fingerprint}; check it on the server and set SFTP_HOST_KEY to it"
+            );
+            return Ok(());
+        }
+    };
     match trusted.verify(offered) {
         Ok(()) => {
             info!(
@@ -2181,6 +2211,25 @@ mod tests {
             Command::Schedule { backup_cron } => assert_eq!(backup_cron, "0 2 * * *"),
             other => panic!("expected schedule command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn host_key_check_accepts_only_booleans() {
+        let parse = |value: &str| {
+            Cli::try_parse_from([
+                "docker-volume-backups",
+                "--sftp-host-key-check",
+                value,
+                "cleanup",
+            ])
+        };
+        assert!(parse("true").unwrap().sftp_host_key_check);
+        assert!(!parse("false").unwrap().sftp_host_key_check);
+        for value in ["no", "0", "off", "False", "", "yes"] {
+            assert!(parse(value).is_err(), "{value:?}");
+        }
+        let default = Cli::try_parse_from(["docker-volume-backups", "cleanup"]).unwrap();
+        assert!(default.sftp_host_key_check);
     }
 
     #[test]

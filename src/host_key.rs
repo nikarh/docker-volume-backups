@@ -32,6 +32,38 @@ pub struct TrustedKeys {
     revoked: Vec<Vec<u8>>,
 }
 
+/// How the SFTP server's host key is checked.
+#[derive(Debug)]
+pub enum HostKeyCheck {
+    /// The server must present one of these keys.
+    Verify(TrustedKeys),
+    /// `SFTP_HOST_KEY_CHECK=false`: any key is accepted.
+    Disabled,
+}
+
+impl HostKeyCheck {
+    /// The check for `host` on `port`: with `enabled`, as [`TrustedKeys::load`]; without, no key may be configured,
+    /// since trusting a key while accepting any other is contradictory.
+    pub fn load(
+        enabled: bool,
+        host_keys: Option<&str>,
+        known_hosts: Option<&str>,
+        host: &str,
+        port: u16,
+    ) -> Result<Self> {
+        if enabled {
+            return TrustedKeys::load(host_keys, known_hosts, host, port).map(Self::Verify);
+        }
+        if host_keys.is_some() || known_hosts.is_some() {
+            bail!(
+                "SFTP_HOST_KEY_CHECK=false contradicts the configured host key (SFTP_HOST_KEY, \
+                 SFTP_HOST_KEY_FILE or SFTP_KNOWN_HOSTS_FILE): remove one or the other"
+            );
+        }
+        Ok(Self::Disabled)
+    }
+}
+
 /// A key the server offered that isn't trusted.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rejection {
@@ -73,7 +105,9 @@ impl TrustedKeys {
                  fingerprint, or SFTP_KNOWN_HOSTS_FILE to a known_hosts file listing it. `ssh-keyscan -p {port} \
                  {host}` prints the keys the server offers; check their fingerprints (`ssh-keygen -lf <file>`) \
                  against the server's own (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on it) over a \
-                 channel you trust before using them"
+                 channel you trust before using them. Or, to connect without verifying the server's identity \
+                 (anything that intercepts the connection could then receive the backups), set \
+                 SFTP_HOST_KEY_CHECK=false"
             );
             bail!(message);
         }
@@ -424,6 +458,7 @@ mod tests {
             error.contains("ssh-keyscan -p 22 sftp.example.com"),
             "{error}"
         );
+        assert!(error.contains("SFTP_HOST_KEY_CHECK=false"), "{error}");
 
         let error = format!("{:#}", load(Some("# nothing yet\n"), None).unwrap_err());
         assert!(
@@ -437,6 +472,36 @@ mod tests {
             error.contains("no host key for sftp.example.com"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn check_can_be_disabled() {
+        let check = |host_keys, known_hosts| {
+            HostKeyCheck::load(false, host_keys, known_hosts, "sftp.example.com", 22)
+        };
+        assert!(matches!(check(None, None), Ok(HostKeyCheck::Disabled)));
+
+        let key = public_key("ssh-ed25519", 1);
+        let known_hosts = format!("sftp.example.com {key}");
+        for (host_keys, known_hosts) in [
+            (Some(key.as_str()), None),
+            (None, Some(known_hosts.as_str())),
+            // Configured even when it lists no key for this server.
+            (Some(""), None),
+        ] {
+            let error = format!("{:#}", check(host_keys, known_hosts).unwrap_err());
+            assert!(
+                error.contains("SFTP_HOST_KEY_CHECK=false contradicts"),
+                "{error}"
+            );
+        }
+
+        let enabled = HostKeyCheck::load(true, Some(&key), None, "sftp.example.com", 22).unwrap();
+        let HostKeyCheck::Verify(keys) = enabled else {
+            panic!("the check is enabled");
+        };
+        assert_eq!(keys.verify(&blob("ssh-ed25519", 1)), Ok(()));
+        assert!(HostKeyCheck::load(true, None, None, "sftp.example.com", 22).is_err());
     }
 
     #[test]
