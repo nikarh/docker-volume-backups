@@ -85,8 +85,8 @@ jobs:
           scripts/build.sh gnu
           scripts/build.sh musl
 
-      # docker build runs BuildKit, which adds a provenance attestation where Docker uses the containerd image store;
-      # it would show up as an unknown/unknown platform in the published index.
+      # Local test builds, without attestations (docker build adds a provenance attestation where Docker uses the
+      # containerd image store): what is pushed is built again below, with them.
       - name: Build and run the images
         run: |
           set -euo pipefail
@@ -108,19 +108,23 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # With BuildKit's attestations of the image: an SBOM (its Syft scan of the image, which reads the crates in the
+      # binary and, in the glibc one, the libc6 package) and SLSA provenance. Its max mode records the build's arguments
+      # and the Dockerfile: only VARIANT, nothing secret. They need a builder of the docker-container driver, and show
+      # as an unknown/unknown platform in the index; publish-manifest carries them over into the joined one.
       - name: Push the images
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
+          docker buildx create --name attest --driver docker-container > /dev/null
           for variant in gnu musl; do
             suffix=
             [[ $variant == gnu ]] || suffix=-$variant
-            for tag in "$GITHUB_REF_NAME" "sha-$GITHUB_SHA"; do
-              docker tag docker-volume-backups:ci-$variant "$IMAGE_NAME:$tag$suffix-$ARCH"
-              docker push "$IMAGE_NAME:$tag$suffix-$ARCH"
-            done
+            docker buildx build --builder attest --sbom=true --provenance=mode=max -f Dockerfile.ci \
+              --build-arg "VARIANT=$variant" --platform "linux/$ARCH" --push \
+              -t "$IMAGE_NAME:$GITHUB_REF_NAME$suffix-$ARCH" -t "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-$ARCH" .
           done
 
   publish-manifest:
@@ -138,15 +142,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # main (or dev) and sha-<commit>, for amd64 and arm64.
+      # main (or dev) and sha-<commit>, for amd64 and arm64: one index of each variant under both tags, with the
+      # per-architecture images' attestations.
       - name: Publish manifests
         run: |
           set -euo pipefail
           for suffix in "" -musl; do
-            for tag in "$GITHUB_REF_NAME" "sha-$GITHUB_SHA"; do
-              docker buildx imagetools create \
-                -t "$IMAGE_NAME:$tag$suffix" \
-                "$IMAGE_NAME:$tag$suffix-amd64" \
-                "$IMAGE_NAME:$tag$suffix-arm64"
-            done
+            docker buildx imagetools create \
+              -t "$IMAGE_NAME:$GITHUB_REF_NAME$suffix" -t "$IMAGE_NAME:sha-$GITHUB_SHA$suffix" \
+              "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-amd64" \
+              "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-arm64"
           done

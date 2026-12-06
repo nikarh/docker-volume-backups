@@ -136,8 +136,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # docker build runs BuildKit, which adds a provenance attestation where Docker uses the containerd image store;
-      # it would show up as an unknown/unknown platform in the published index.
+      # The local test build has no attestations (docker build adds a provenance attestation where Docker uses the
+      # containerd image store). What is pushed is built again, with BuildKit's attestations: an SBOM (its Syft scan of
+      # the image, which reads the crates in the binary and, in the glibc one, the libc6 package) and SLSA provenance.
+      # Its max mode records the build's arguments and the Dockerfile: only VARIANT, nothing secret. They need a builder
+      # of the docker-container driver, and show as an unknown/unknown platform in the index; publish-release-manifest
+      # carries them over into the joined one.
       - name: Build, check and push the images
         env:
           ARCH: ${{ matrix.arch }}
@@ -146,6 +150,7 @@ jobs:
           SEMVER_MAJOR: ${{ needs.prepare-release.outputs.semver_major }}
         run: |
           set -euo pipefail
+          docker buildx create --name attest --driver docker-container > /dev/null
           for variant in gnu musl; do
             suffix=
             [[ $variant == gnu ]] || suffix=-$variant
@@ -156,10 +161,12 @@ jobs:
             sbom=$(SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q "docker:$image" -o json)
             jq -e 'any(.artifacts[]; .name == "docker-volume-backups" and .type == "rust-crate")' <<<"$sbom" > /dev/null
             [[ $variant != gnu ]] || jq -e 'any(.artifacts[]; .name == "libc6" and .type == "deb")' <<<"$sbom" > /dev/null
+            refs=()
             for tag in "v$VERSION" "$VERSION" "$SEMVER_MINOR" "$SEMVER_MAJOR" stable latest; do
-              docker tag "$image" "$IMAGE_NAME:$tag$suffix-$ARCH"
-              docker push "$IMAGE_NAME:$tag$suffix-$ARCH"
+              refs+=(-t "$IMAGE_NAME:$tag$suffix-$ARCH")
             done
+            docker buildx build --builder attest --sbom=true --provenance=mode=max -f Dockerfile.ci \
+              --build-arg "VARIANT=$variant" --platform "linux/$ARCH" --push "${refs[@]}" .
           done
 
   publish-release-manifest:
@@ -183,13 +190,15 @@ jobs:
           SEMVER_MAJOR: ${{ needs.prepare-release.outputs.semver_major }}
         run: |
           set -euo pipefail
+          # One index of each variant under all its tags, with the per-architecture images' attestations.
           for suffix in "" -musl; do
+            refs=()
             for tag in "v$VERSION" "$VERSION" "$SEMVER_MINOR" "$SEMVER_MAJOR" stable latest; do
-              docker buildx imagetools create \
-                -t "$IMAGE_NAME:$tag$suffix" \
-                "$IMAGE_NAME:$tag$suffix-amd64" \
-                "$IMAGE_NAME:$tag$suffix-arm64"
+              refs+=(-t "$IMAGE_NAME:$tag$suffix")
             done
+            docker buildx imagetools create "${refs[@]}" \
+              "$IMAGE_NAME:$VERSION$suffix-amd64" \
+              "$IMAGE_NAME:$VERSION$suffix-arm64"
           done
 
   create-github-release:
