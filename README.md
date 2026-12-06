@@ -129,7 +129,7 @@ Images are published to `ghcr.io/nikarh/docker-volume-backups` for amd64 and arm
 
 | Tags | Image |
 |---|---|
-| `latest`, `X.Y.Z`, `X.Y`, `X`, `main` | The binary linked against glibc, with glibc's loader and the libraries it needs (from Debian), and nothing else. The default |
+| `latest`, `X.Y.Z`, `X.Y`, `X`, `main` | The binary linked against glibc, with glibc's loader and the libraries it needs (from Debian), and Debian's record of the `libc6` package they come from (with its `os-release`), so scanners match them against Debian's advisories. The default |
 | `latest-musl`, `X.Y.Z-musl`, `X.Y-musl`, `X-musl`, `main-musl` | The static musl binary alone |
 
 The other tags (`stable`, `vX.Y.Z`, `sha-<commit>`) come in both variants the same way, with `-musl` for musl.
@@ -139,6 +139,25 @@ Both have OpenSSL, libssh2, zlib, zstd and xz compiled in. The glibc binary is b
 The musl build links [mimalloc](https://github.com/microsoft/mimalloc) in place of musl's allocator, which is slow and keeps the memory a backup frees; the tool and the compression and SSH libraries all allocate with it. It runs with mimalloc's defaults, which can be changed with its [environment variables](https://microsoft.github.io/mimalloc/environment.html) (for example `MIMALLOC_PURGE_DELAY=0` hands freed memory back at once). The glibc build uses glibc's allocator.
 
 `docker build .` builds the glibc image from source, `docker build --build-arg VARIANT=musl .` the musl one.
+
+### Verifying
+
+Every image of `main` and of a release is built by this repository's workflows, which sign a [provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations) of it (which workflow built it, from which commit) and one of the SBOM of each of its platforms. The GitHub CLI checks them:
+
+```sh
+# Built from this repository by its workflow:
+gh attestation verify oci://ghcr.io/nikarh/docker-volume-backups:latest --repo nikarh/docker-volume-backups
+# The signed SBOMs (one for each platform):
+gh attestation verify oci://ghcr.io/nikarh/docker-volume-backups:latest --repo nikarh/docker-volume-backups \
+  --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[].verificationResult.statement.predicate'
+```
+
+The binary itself lists the crates it is built from ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable)), so scanners read them from the executable or the image without the SBOM: `cargo audit bin docker-volume-backups`, `syft docker-volume-backups`, `trivy image ghcr.io/nikarh/docker-volume-backups:latest`, `grype ghcr.io/nikarh/docker-volume-backups:latest`. The glibc image also carries Debian's record of the `libc6` package its libraries come from, so scanners match glibc against Debian's advisories; the `-musl` image has nothing but the binary. The images carry BuildKit's SBOM and provenance attestations too:
+
+```sh
+docker buildx imagetools inspect ghcr.io/nikarh/docker-volume-backups:latest --format '{{json .SBOM}}'
+docker buildx imagetools inspect ghcr.io/nikarh/docker-volume-backups:latest --format '{{json .Provenance}}'
+```
 
 ## Docker Compose: local storage
 

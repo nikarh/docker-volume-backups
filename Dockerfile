@@ -54,7 +54,7 @@ COPY . .
 
 RUN set -eux; \
   target="$(uname -m)-unknown-linux-gnu"; \
-  cargo zigbuild --locked --release --target "$target.2.28"; \
+  cargo auditable zigbuild --locked --release --target "$target.2.28"; \
   mkdir -p /rootfs; \
   cp "target/$target/release/docker-volume-backups" /rootfs/; \
   ldd /rootfs/docker-volume-backups | grep -q 'libc\.so\.6'; \

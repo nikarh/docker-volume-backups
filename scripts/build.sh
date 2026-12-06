@@ -6,8 +6,9 @@
 #         glibc's own, which Dockerfile.ci copies from Debian.
 #   musl  static, with mimalloc in place of musl's allocator.
 #
-# OpenSSL (vendored by ssh2), libssh2, zlib, zstd and xz are compiled in statically in both. The Dockerfile builds the
-# same from source.
+# OpenSSL (vendored by ssh2), libssh2, zlib, zstd and xz are compiled in statically in both. Both embed the list of
+# crates they're built from (cargo-auditable), which scanners (cargo audit bin, Syft, Trivy, Grype) read. The Dockerfile
+# builds the same from source.
 #
 #   scripts/build.sh <gnu|musl>
 set -euo pipefail
@@ -22,10 +23,11 @@ case "${variant}" in
   *) echo "unknown variant: ${variant}" >&2; exit 2 ;;
 esac
 rustup target add "${target}" > /dev/null
-cargo zigbuild --locked --release --target "${zig_target}"
+cargo auditable zigbuild --locked --release --target "${zig_target}"
 binary=target/${target}/release/docker-volume-backups
 
 fail() { echo "${binary}: $1" >&2; exit 1; }
+readelf -SW "${binary}" | grep -q ' \.dep-v0 ' || fail "has no dependency list"
 needed=$(readelf -dW "${binary}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p')
 if [[ ${variant} == gnu ]]; then
   newest=$(objdump -T "${binary}" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)

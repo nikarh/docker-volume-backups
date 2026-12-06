@@ -3,12 +3,27 @@
 # images from source. ci-rootfs/<gnu|musl>/ holds each variant's files: the binary and /scratch (mode 1777).
 #
 # VARIANT=gnu (the default): the binary linked against glibc 2.28, with glibc's loader and the libraries it needs
-# from Debian, and nothing else. VARIANT=musl: the static musl binary alone, with mimalloc in place of musl's
-# allocator.
+# from Debian, and Debian's record of the libc6 package they're from. VARIANT=musl: the static musl binary alone,
+# with mimalloc in place of musl's allocator.
 ARG VARIANT=gnu
 
 # Only files are taken from it, at the paths Debian's loader looks in; nothing of it runs.
 FROM debian:13.8-slim AS debian
+
+# The libc6 package's entry of the same image's package database, and the checksums of the files of it the image
+# has, in /var/lib/dpkg/status.d/ as in distroless images, with Debian's os-release and debian_version (Trivy reads
+# the release from that one): scanners (Syft, Trivy, Grype, Docker Scout) then know which glibc the image carries and
+# match it against Debian's advisories. Run on the build machine's platform, on the target platform's files.
+FROM --platform=$BUILDPLATFORM debian:13.8-slim AS libc6
+COPY --from=debian /var/lib/dpkg/status /var/lib/dpkg/info/libc6:*.md5sums /usr/lib/os-release /etc/debian_version /in/
+RUN set -eu; \
+    mkdir -p /out/etc /out/var/lib/dpkg/status.d; \
+    cp /in/os-release /in/debian_version /out/etc/; \
+    awk '/^Package: libc6$/ { p = 1 } p { print } p && /^$/ { exit }' /in/status > /out/var/lib/dpkg/status.d/libc6; \
+    grep -q '^Version: ' /out/var/lib/dpkg/status.d/libc6; \
+    grep -E '/(ld-linux[^/]*|libc\.so\.6|libpthread\.so\.0|libdl\.so\.2)$' /in/libc6:*.md5sums \
+      > /out/var/lib/dpkg/status.d/libc6.md5sums; \
+    test "$(wc -l < /out/var/lib/dpkg/status.d/libc6.md5sums)" = 4
 
 FROM scratch AS gnu-amd64
 COPY --from=debian /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib64/ld-linux-x86-64.so.2
@@ -23,6 +38,7 @@ COPY --from=debian /usr/lib/aarch64-linux-gnu/libc.so.6 /usr/lib/aarch64-linux-g
     /usr/lib/aarch64-linux-gnu/libdl.so.2 /usr/lib/aarch64-linux-gnu/
 
 FROM gnu-${TARGETARCH} AS gnu
+COPY --from=libc6 /out/ /
 FROM scratch AS musl
 
 FROM ${VARIANT}
