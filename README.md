@@ -134,7 +134,7 @@ Images are published to `ghcr.io/nikarh/docker-volume-backups` for amd64 and arm
 
 The other tags (`stable`, `vX.Y.Z`, `sha-<commit>`) come in both variants the same way, with `-musl` for musl.
 
-Both have OpenSSL, libssh2, zlib, zstd and xz compiled in. The glibc binary is built against glibc 2.31, so it also runs outside the image on any Linux with glibc 2.31 or later (Debian 11, Ubuntu 20.04 and newer).
+Both have OpenSSL, libssh2, zlib, zstd and xz compiled in. The glibc binary is built against glibc 2.28, so it also runs outside the image on any Linux with glibc 2.28 or later (RHEL/Alma/Rocky 8, Debian 10, Ubuntu 18.10 and newer).
 
 The musl build links [mimalloc](https://github.com/microsoft/mimalloc) in place of musl's allocator, which is slow and keeps the memory a backup frees; the tool and the compression and SSH libraries all allocate with it. It runs with mimalloc's defaults, which can be changed with its [environment variables](https://microsoft.github.io/mimalloc/environment.html) (for example `MIMALLOC_PURGE_DELAY=0` hands freed memory back at once). The glibc build uses glibc's allocator.
 
