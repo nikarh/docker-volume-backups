@@ -334,9 +334,14 @@ mod tests {
         format!("{key_type} {}", STANDARD.encode(blob(key_type, filler)))
     }
 
-    /// A hashed `known_hosts` name, as `ssh-keygen -H` writes it.
-    fn hashed(name: &str, salt: &[u8]) -> String {
-        let mut mac = Hmac::<Sha1>::new_from_slice(salt).unwrap();
+    /// A hashed `known_hosts` name, as `ssh-keygen -H` writes it: with a random 20-byte salt.
+    fn hashed(name: &str) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        let salt: Vec<u8> = (0..3)
+            .flat_map(|_| RandomState::new().hash_one(name).to_le_bytes())
+            .take(20)
+            .collect();
+        let mut mac = Hmac::<Sha1>::new_from_slice(&salt).unwrap();
         mac.update(name.as_bytes());
         format!(
             "|1|{}|{}",
@@ -483,9 +488,9 @@ mod tests {
     fn known_hosts_hashed_entries() {
         let text = format!(
             "{} {}\n{} {}\n",
-            hashed("other.example.com", b"salt-one-twenty-bytes"),
+            hashed("other.example.com"),
             public_key("ssh-ed25519", 1),
-            hashed("sftp.example.com", b"salt-two-twenty-bytes"),
+            hashed("sftp.example.com"),
             public_key("ssh-ed25519", 2),
         );
         let keys = load(None, Some(&text)).unwrap();
@@ -502,7 +507,7 @@ mod tests {
             "sftp.example.com {}\n[sftp.example.com]:2222 {}\n{} {}\n",
             public_key("ssh-ed25519", 1),
             public_key("ssh-ed25519", 2),
-            hashed("[sftp.example.com]:2200", b"salt"),
+            hashed("[sftp.example.com]:2200"),
             public_key("ssh-ed25519", 3),
         );
         let on_port =
