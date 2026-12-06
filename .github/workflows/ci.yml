@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main, master, dev]
+  # Auto-merge runs it on main after merging a pull request: its merge triggers no push.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -47,7 +49,7 @@ jobs:
 
   # Both images of each architecture, on a runner of that architecture: the binaries are built on the runner with
   # cargo-zigbuild from a build cache (scripts/build.sh, which checks them), Dockerfile.ci wraps them, and each image
-  # runs before it is pushed, so a missing library fails here, not where it runs. Pushes to main and dev push them
+  # runs before it is pushed, so a missing library fails here, not where it runs. Runs on main and dev push them
   # under per-architecture tags, which publish-manifest joins. The plain tags are the binary linked against glibc, the
   # same tags with -musl the static musl binary.
   images:
@@ -112,7 +114,7 @@ jobs:
           done
 
       - name: Log in to GHCR
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -124,7 +126,7 @@ jobs:
       # and the Dockerfile: only VARIANT, nothing secret. They need a builder of the docker-container driver, and show
       # as an unknown/unknown platform in the index; publish-manifest carries them over into the joined one.
       - name: Push the images
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -139,7 +141,7 @@ jobs:
           done
 
   publish-manifest:
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     needs: [lint-test, images]
