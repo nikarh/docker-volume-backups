@@ -16,6 +16,15 @@ Storage is selected with `STORAGE_DRIVER`.
 
 `sftp` connects to `SFTP_URL`, for example `ssh://backup@example.com:22/backups`. The tool authenticates with either a password or an SSH private key. Secrets can be provided directly with env vars or through Docker secret files. File paths are configurable and default to Docker secret paths under `/run/secrets`.
 
+Before it authenticates, the tool checks the server's host key, so a machine that impersonates the server gets neither the backups nor the credentials. Without a trusted key it refuses to connect. Trust a key with either:
+
+- `SFTP_HOST_KEY`: the server's public host key as in its `.pub` file (`ssh-ed25519 AAAA...`), or that key's fingerprint as `ssh-keygen -l` prints it (`SHA256:...`), one per line. With public keys, the server is asked for a key of their type. A fingerprint doesn't tell the type, so the server presents the key it would present to any client of libssh2: ECDSA if it has one, else Ed25519, else RSA.
+- `SFTP_KNOWN_HOSTS_FILE`: an OpenSSH `known_hosts` file, with plain or hashed host names, `[host]:port` for ports other than 22, and `@revoked` keys, which are never accepted.
+
+To get the key, run `ssh-keyscan -p <port> <host>`, and before trusting what it prints, compare its fingerprints (`ssh-keygen -lf <file>`) with the server's own (for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server) over a channel you trust.
+
+`SFTP_HOST_KEY_CHECK=false` turns the check off: any host key is accepted. **Anything that can intercept the connection can then pose as the server, receive every backup, and hand forged archives to restores.** Use it only where that path can't be tampered with, and only until the key is pinned: every connection logs a warning with the fingerprint of the key the server presented. It can't be combined with a configured key.
+
 SFTP backups stream the compressed tar directly into the remote SFTP file. The archive is not created on local disk first.
 
 Both storage drivers create missing destination directories recursively when writing archives, including per-volume directories.
@@ -103,6 +112,10 @@ Every option can be supplied as a CLI flag or environment variable. Command-spec
 | `--sftp-private-key-file` | `SFTP_PRIVATE_KEY_FILE` | `/run/secrets/SFTP_PRIVATE_KEY` | File containing the SSH private key. |
 | `--sftp-private-key-passphrase` | `SFTP_PRIVATE_KEY_PASSPHRASE` | unset | SSH private key passphrase secret. |
 | `--sftp-private-key-passphrase-file` | `SFTP_PRIVATE_KEY_PASSPHRASE_FILE` | `/run/secrets/SFTP_PRIVATE_KEY_PASSPHRASE` | File containing the key passphrase. |
+| `--sftp-host-key` | `SFTP_HOST_KEY` | unset | The SFTP server's public host key (`ssh-ed25519 AAAA...`) or its `SHA256:` fingerprint, one per line. The server must present one of them. See [Storage](#storage). |
+| `--sftp-host-key-file` | `SFTP_HOST_KEY_FILE` | `/run/secrets/SFTP_HOST_KEY` | File containing `SFTP_HOST_KEY`, such as the server's `ssh_host_ed25519_key.pub`. |
+| `--sftp-known-hosts-file` | `SFTP_KNOWN_HOSTS_FILE` | unset | OpenSSH `known_hosts` file whose keys for the SFTP server are trusted. With neither this nor `SFTP_HOST_KEY`, the `sftp` driver refuses to start. |
+| `--sftp-host-key-check` | `SFTP_HOST_KEY_CHECK` | `true` | `true` or `false`. **`false` accepts any host key, so anything that intercepts the connection can pose as the SFTP server**; each connection then logs a warning with the server's key fingerprint. Not allowed together with a configured host key. |
 | `--compression` | `COMPRESSION` | `zstd` | `zstd` or `xz` for new archives. Restores pick the decoder from the archive extension, so existing `.tar.xz` archives stay restorable and count toward retention. See [Compression](#compression). |
 | `--compression-level` | `COMPRESSION_LEVEL` | `3` (zstd), `6` (xz) | Compression level: 1-22 for zstd, 0-9 for xz. |
 | `--retention-policy` | `RETENTION_POLICY` | `count` | `count` or `size`. |
@@ -198,7 +211,7 @@ No additional capabilities are required for local storage; the writable `/backup
 
 ## Docker Compose: SFTP storage
 
-This example streams backups to SFTP using an SSH private key mounted as a Docker secret.
+This example streams backups to SFTP using an SSH private key mounted as a Docker secret, and checks that the server presents the host key given in `SFTP_HOST_KEY`.
 
 ```yaml
 services:
@@ -215,6 +228,8 @@ services:
       STORAGE_DRIVER: sftp
       SFTP_URL: ssh://backup@example.com:22/server-a
       SFTP_PRIVATE_KEY_FILE: /run/secrets/SFTP_PRIVATE_KEY
+      # The server's public host key; check its fingerprint before trusting it.
+      SFTP_HOST_KEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHU1M9zb7fXwMWLiGPTlXJwl0bts94n4vUPU6jFIyig4
       BACKUP_CRON: "0 1 * * *"
       RETENTION_POLICY: size
       RETENTION_MIN_COUNT: 3

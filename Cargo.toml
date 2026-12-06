@@ -10,14 +10,18 @@ strip = "symbols"
 
 [dependencies]
 anyhow = "1.0.102"
+base64 = "0.23.1"
 chrono = { version = "0.4.44", features = ["clock", "std"] }
 clap = { version = "4.6.1", features = ["derive", "env"] }
 cron = "0.17.0"
 env_logger = "0.11.10"
 filetime = "0.2.29"
+hmac = "0.13.0"
 humantime = "2.3.0"
 libc = "0.2.186"
 log = "0.4.29"
+sha1 = "0.11.0"
+sha2 = "0.11.3"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl"] }
 tar = "0.4.46"
 tempfile = "3.27.0"
