@@ -110,9 +110,10 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install zig and cargo-zigbuild
+      - name: Install zig, cargo-zigbuild, cargo-auditable and Syft
         run: |
           scripts/install-zig.sh "$RUNNER_TEMP/zig" "$RUNNER_TEMP/zig-bin"
+          scripts/install-syft.sh "$RUNNER_TEMP/zig-bin"
           echo "$RUNNER_TEMP/zig-bin" >> "$GITHUB_PATH"
 
       # CI's images job's cache (see there).
@@ -151,6 +152,10 @@ jobs:
             image="$IMAGE_NAME:$VERSION$suffix-$ARCH"
             docker build --provenance=false -f Dockerfile.ci --build-arg VARIANT=$variant -t "$image" .
             docker run --rm "$image" --version
+            # Scanners see the crates in the binary, and the glibc one's libc6 package.
+            sbom=$(SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q "docker:$image" -o json)
+            jq -e 'any(.artifacts[]; .name == "docker-volume-backups" and .type == "rust-crate")' <<<"$sbom" > /dev/null
+            [[ $variant != gnu ]] || jq -e 'any(.artifacts[]; .name == "libc6" and .type == "deb")' <<<"$sbom" > /dev/null
             for tag in "v$VERSION" "$VERSION" "$SEMVER_MINOR" "$SEMVER_MAJOR" stable latest; do
               docker tag "$image" "$IMAGE_NAME:$tag$suffix-$ARCH"
               docker push "$IMAGE_NAME:$tag$suffix-$ARCH"

@@ -129,7 +129,7 @@ Images are published to `ghcr.io/nikarh/docker-volume-backups` for amd64 and arm
 
 | Tags | Image |
 |---|---|
-| `latest`, `X.Y.Z`, `X.Y`, `X`, `main` | The binary linked against glibc, with glibc's loader and the libraries it needs (from Debian), and nothing else. The default |
+| `latest`, `X.Y.Z`, `X.Y`, `X`, `main` | The binary linked against glibc, with glibc's loader and the libraries it needs (from Debian), and Debian's record of the `libc6` package they come from (with its `os-release`), so scanners match them against Debian's advisories. The default |
 | `latest-musl`, `X.Y.Z-musl`, `X.Y-musl`, `X-musl`, `main-musl` | The static musl binary alone |
 
 The other tags (`stable`, `vX.Y.Z`, `sha-<commit>`) come in both variants the same way, with `-musl` for musl.
