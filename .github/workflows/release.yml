@@ -14,15 +14,18 @@ on:
           - major
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   IMAGE_NAME: ghcr.io/nikarh/docker-volume-backups
 
 jobs:
   prepare-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      # Pushes the release commits and the tag.
+      contents: write
     outputs:
       semver_major: ${{ steps.version.outputs.semver_major }}
       semver_minor: ${{ steps.version.outputs.semver_minor }}
@@ -60,9 +63,11 @@ jobs:
             patch=$((patch+1))
           fi
           next="$major.$minor.$patch"
-          echo "semver_major=$major" >> "$GITHUB_OUTPUT"
-          echo "semver_minor=$major.$minor" >> "$GITHUB_OUTPUT"
-          echo "version=$next" >> "$GITHUB_OUTPUT"
+          {
+            echo "semver_major=$major"
+            echo "semver_minor=$major.$minor"
+            echo "version=$next"
+          } >> "$GITHUB_OUTPUT"
           sed -i -E "0,/^version = \".*\"/s//version = \"$next\"/" Cargo.toml
           cargo check
           git add Cargo.toml Cargo.lock
@@ -93,16 +98,21 @@ jobs:
   # wrapped by Dockerfile.ci, each image run before it is pushed. The plain tags are the binary linked against glibc,
   # the same tags with -musl the static musl binary.
   build-release-image:
+    name: build-release-image (${{ matrix.arch }})
     needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -175,7 +185,8 @@ jobs:
 
   publish-release-manifest:
     needs: [prepare-release, build-release-image]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: write
@@ -244,7 +255,10 @@ jobs:
 
   create-github-release:
     needs: [prepare-release, publish-release-manifest]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
