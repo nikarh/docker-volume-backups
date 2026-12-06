@@ -517,7 +517,8 @@ impl SftpStorage {
             bail!("SFTP_URL must use ssh:// or sftp://");
         }
 
-        let host = parsed.host_str().context("SFTP_URL must include a host")?;
+        let host = sftp_host(&parsed)?;
+        let host = host.as_str();
         let port = parsed.port().unwrap_or(22);
         let username = if parsed.username().is_empty() {
             env::var("USER").unwrap_or_else(|_| "backup".to_owned())
@@ -1938,6 +1939,15 @@ fn parse_size(value: &str) -> Result<u64, String> {
         .ok_or_else(|| "size is too large".to_owned())
 }
 
+/// The host of `SFTP_URL` as a name to connect to: an IPv6 address without the brackets the URL needs around it.
+fn sftp_host(url: &Url) -> Result<String> {
+    Ok(match url.host().context("SFTP_URL must include a host")? {
+        url::Host::Domain(domain) => domain.to_owned(),
+        url::Host::Ipv4(address) => address.to_string(),
+        url::Host::Ipv6(address) => address.to_string(),
+    })
+}
+
 fn normalize_remote_dir(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
@@ -2007,6 +2017,18 @@ fn set_header_mtime(header: &mut Header, modified: std::time::SystemTime) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sftp_host_drops_ipv6_brackets() {
+        let host = |url: &str| sftp_host(&Url::parse(url).unwrap()).unwrap();
+        assert_eq!(host("ssh://backup@example.com:22/backups"), "example.com");
+        assert_eq!(host("sftp://192.0.2.10/backups"), "192.0.2.10");
+        assert_eq!(
+            host("ssh://backup@[2001:db8::10]:2222/backups"),
+            "2001:db8::10"
+        );
+        assert!(sftp_host(&Url::parse("ssh:/backups").unwrap()).is_err());
+    }
 
     #[test]
     fn parses_binary_sizes() {
