@@ -1,3 +1,10 @@
+/// The static musl build links mimalloc in place of musl's malloc (libmimalloc-sys's `override`), so Rust, zstd, xz,
+/// libssh2 and OpenSSL all allocate with it: musl's allocator is slow and keeps the memory a backup frees. Named here
+/// because an unused crate isn't linked. Its options are set at runtime with mimalloc's environment variables. The
+/// glibc build keeps glibc's allocator.
+#[cfg(target_env = "musl")]
+extern crate libmimalloc_sys as _;
+
 use std::{
     env,
     fs::{self, File, OpenOptions},

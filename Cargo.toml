@@ -26,3 +26,6 @@ url = "2.5.8"
 walkdir = "2.5.0"
 xz2 = { version = "0.1.7", features = ["static"] }
 zstd = "0.14.3"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+libmimalloc-sys = { version = "0.1.49", features = ["override"] }
