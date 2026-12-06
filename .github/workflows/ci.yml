@@ -7,6 +7,11 @@ on:
   # Auto-merge runs it on main after merging a pull request: its merge triggers no push.
   workflow_dispatch:
 
+# A new push cancels the run of the one before it, except on the branches whose runs publish images.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
+
 permissions:
   contents: read
 
