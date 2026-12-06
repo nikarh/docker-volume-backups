@@ -119,6 +119,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Built natively on a runner of the architecture, so its binary runs before it is pushed.
+      # docker build runs BuildKit, which adds a provenance attestation where Docker uses the containerd image
+      # store; it would show up as an unknown/unknown platform in the published index.
       - name: Build, check and push image
         env:
           VARIANT: ${{ matrix.variant }}
@@ -128,7 +130,7 @@ jobs:
           SEMVER_MAJOR: ${{ needs.prepare-release.outputs.semver_major }}
         run: |
           set -euo pipefail
-          docker build --build-arg VARIANT="$VARIANT" -t "$IMAGE_NAME:$VERSION$TAG_SUFFIX" .
+          docker build --provenance=false --build-arg VARIANT="$VARIANT" -t "$IMAGE_NAME:$VERSION$TAG_SUFFIX" .
           docker run --rm "$IMAGE_NAME:$VERSION$TAG_SUFFIX" --version
           for tag in "v$VERSION" "$VERSION" "$SEMVER_MINOR" "$SEMVER_MAJOR" stable latest; do
             docker tag "$IMAGE_NAME:$VERSION$TAG_SUFFIX" "$IMAGE_NAME:$tag$TAG_SUFFIX"

@@ -1,4 +1,4 @@
-# VARIANT=gnu (the default): the binary linked against glibc (2.31 or newer), with glibc's loader and the libraries
+# VARIANT=gnu (the default): the binary linked against glibc (2.28 or newer), with glibc's loader and the libraries
 # it needs from Debian, and nothing else. VARIANT=musl: a static musl binary alone, with mimalloc in place of musl's
 # allocator (which is slow and keeps the memory a backup frees).
 #
@@ -30,8 +30,8 @@ RUN set -eux; \
   mkdir -m 1777 /rootfs/scratch; \
   chroot /rootfs /docker-volume-backups --version
 
-# Linked against glibc 2.31 by cargo-zigbuild (zig links against that version's symbols, so the binary runs on any
-# glibc from 2.31 on), built natively for each target platform. Debian's loader and the libraries the binary needs go
+# Linked against glibc 2.28 by cargo-zigbuild (zig links against that version's symbols, so the binary runs on any
+# glibc from 2.28 on), built natively for each target platform. Debian's loader and the libraries the binary needs go
 # along, at the paths the loader looks in.
 FROM rust:1.95.0-slim-trixie AS build-gnu
 
@@ -74,10 +74,16 @@ COPY . .
 
 RUN set -eux; \
   target="$(uname -m)-unknown-linux-gnu"; \
-  cargo zigbuild --locked --release --target "$target.2.31"; \
+  cargo zigbuild --locked --release --target "$target.2.28"; \
   mkdir -p /rootfs; \
   cp "target/$target/release/docker-volume-backups" /rootfs/; \
   ldd /rootfs/docker-volume-backups | grep -q 'libc\.so\.6'; \
+  # No glibc symbol newer than 2.28, so it runs on any glibc from 2.28 on.
+  newest="$(objdump -T /rootfs/docker-volume-backups | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)"; \
+  test "$(printf '%s\n' "$newest" GLIBC_2.28 | sort -V | tail -n 1)" = GLIBC_2.28; \
+  # Only glibc's own libraries are linked: a library found on the build machine would be missing where it runs.
+  ! readelf -d /rootfs/docker-volume-backups | awk '$2 == "(NEEDED)" {print $5}' | tr -d '[]' \
+    | grep -Ev '^(libc|libm|libpthread|libdl|librt)\.so\.[0-9]+$|^ld-linux'; \
   # What ldd lists: the loader (a path of its own) and the libraries it resolves.
   for lib in $(ldd /rootfs/docker-volume-backups | awk '$2 == "=>" {print $3} $1 ~ /^\// {print $1}'); do \
     cp -L --parents "$lib" /rootfs/; \
