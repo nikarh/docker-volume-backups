@@ -63,9 +63,11 @@ jobs:
             patch=$((patch+1))
           fi
           next="$major.$minor.$patch"
-          echo "semver_major=$major" >> "$GITHUB_OUTPUT"
-          echo "semver_minor=$major.$minor" >> "$GITHUB_OUTPUT"
-          echo "version=$next" >> "$GITHUB_OUTPUT"
+          {
+            echo "semver_major=$major"
+            echo "semver_minor=$major.$minor"
+            echo "version=$next"
+          } >> "$GITHUB_OUTPUT"
           sed -i -E "0,/^version = \".*\"/s//version = \"$next\"/" Cargo.toml
           cargo check
           git add Cargo.toml Cargo.lock
