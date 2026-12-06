@@ -35,34 +35,14 @@ RUN set -eux; \
 # along, at the paths the loader looks in.
 FROM rust:1.95.0-slim-trixie AS build-gnu
 
-ARG ZIG_VERSION=0.17.1
-ARG CARGO_ZIGBUILD_VERSION=0.24.1
-
 # gcc for the build scripts (they run here), perl and make for OpenSSL's build.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev make perl xz-utils \
   && rm -rf /var/lib/apt/lists/*
 
-RUN set -eux; \
-  arch="$(uname -m)"; \
-  case "$arch" in \
-    x86_64) zig_sha=3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a; \
-      zigbuild_sha=32581c8e13f27a807bb244aaaac870522f5b51263c766cf77b1a99771ce9fa5c ;; \
-    aarch64) zig_sha=a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795; \
-      zigbuild_sha=70bb4c9cc71a6d16211b9079996e3cd588671053312adeff4d043499ed887601 ;; \
-    *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
-  esac; \
-  curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-$arch-linux-$ZIG_VERSION.tar.xz"; \
-  echo "$zig_sha  /tmp/zig.tar.xz" | sha256sum -c; \
-  mkdir /opt/zig; \
-  tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1; \
-  ln -s /opt/zig/zig /usr/local/bin/zig; \
-  curl -fsSL -o /tmp/zigbuild.tar.xz \
-    "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$CARGO_ZIGBUILD_VERSION/cargo-zigbuild-$arch-unknown-linux-gnu.tar.xz"; \
-  echo "$zigbuild_sha  /tmp/zigbuild.tar.xz" | sha256sum -c; \
-  tar -xJf /tmp/zigbuild.tar.xz -C /usr/local/cargo/bin --strip-components=1 \
-    "cargo-zigbuild-$arch-unknown-linux-gnu/cargo-zigbuild"; \
-  rm /tmp/zig.tar.xz /tmp/zigbuild.tar.xz
+# zig and cargo-zigbuild, the versions CI's runners build with.
+COPY scripts/install-zig.sh /tmp/install-zig.sh
+RUN /tmp/install-zig.sh /opt/zig /usr/local/bin && rm /tmp/install-zig.sh
 
 WORKDIR /src
 
