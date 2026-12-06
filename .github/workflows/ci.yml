@@ -13,7 +13,7 @@ env:
   IMAGE_NAME: ghcr.io/nikarh/docker-volume-backups
 
 jobs:
-  lint-test-build:
+  lint-test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -42,67 +42,86 @@ jobs:
       - name: Cargo deny
         run: cargo deny check
 
-      - name: Build release
-        run: cargo build --locked --release
-
-      # Both images build on the runner, and their binaries run: a missing library fails here, not where they run.
-      - name: Build container images
-        run: |
-          set -euo pipefail
-          for variant in gnu musl; do
-            docker build --provenance=false --build-arg VARIANT=$variant -t docker-volume-backups:ci-$variant .
-            docker run --rm docker-volume-backups:ci-$variant --version
-          done
-
-  # The plain tags are the binary linked against glibc, the same tags with -musl the static musl binary.
-  publish-main-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  # Both images of each architecture, on a runner of that architecture: the binaries are built on the runner with
+  # cargo-zigbuild from a build cache (scripts/build.sh, which checks them), Dockerfile.ci wraps them, and each image
+  # runs before it is pushed, so a missing library fails here, not where it runs. Pushes to main and dev push them
+  # under per-architecture tags, which publish-manifest joins. The plain tags are the binary linked against glibc, the
+  # same tags with -musl the static musl binary.
+  images:
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
-        variant: [gnu, musl]
         include:
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
             runner: ubuntu-24.04-arm
-          - variant: gnu
-            suffix: ""
-          - variant: musl
-            suffix: -musl
     runs-on: ${{ matrix.runner }}
-    needs: lint-test-build
     steps:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install zig and cargo-zigbuild
+        run: |
+          scripts/install-zig.sh "$RUNNER_TEMP/zig" "$RUNNER_TEMP/zig-bin"
+          echo "$RUNNER_TEMP/zig-bin" >> "$GITHUB_PATH"
+
+      # The release workflow's image jobs share it (rust-cache adds the runner's architecture to the key).
+      # cargo-zigbuild's linker wrappers are in every crate's fingerprint, so a change of zig or cargo-zigbuild starts a
+      # new cache. Saved only from main: a pull request's copy would crowd main's out of the repository's cache.
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: images-${{ hashFiles('scripts/install-zig.sh', 'scripts/build.sh') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the binaries
+        run: |
+          set -euo pipefail
+          scripts/build.sh gnu
+          scripts/build.sh musl
+
+      # docker build runs BuildKit, which adds a provenance attestation where Docker uses the containerd image store;
+      # it would show up as an unknown/unknown platform in the published index.
+      - name: Build and run the images
+        run: |
+          set -euo pipefail
+          for variant in gnu musl; do
+            docker build --provenance=false -f Dockerfile.ci --build-arg VARIANT=$variant \
+              -t docker-volume-backups:ci-$variant .
+            docker run --rm docker-volume-backups:ci-$variant --version
+          done
+
       - name: Log in to GHCR
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Built natively on a runner of the architecture, so its binary runs before it is pushed.
-      # docker build runs BuildKit, which adds a provenance attestation where Docker uses the containerd image
-      # store; it would show up as an unknown/unknown platform in the published index.
-      - name: Build, check and push image
+      - name: Push the images
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
         env:
-          VARIANT: ${{ matrix.variant }}
-          TAG_SUFFIX: ${{ matrix.suffix }}-${{ matrix.arch }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker build --provenance=false --build-arg VARIANT="$VARIANT" -t "$IMAGE_NAME:main$TAG_SUFFIX" .
-          docker run --rm "$IMAGE_NAME:main$TAG_SUFFIX" --version
-          docker tag "$IMAGE_NAME:main$TAG_SUFFIX" "$IMAGE_NAME:sha-$GITHUB_SHA$TAG_SUFFIX"
-          docker push "$IMAGE_NAME:main$TAG_SUFFIX"
-          docker push "$IMAGE_NAME:sha-$GITHUB_SHA$TAG_SUFFIX"
+          for variant in gnu musl; do
+            suffix=
+            [[ $variant == gnu ]] || suffix=-$variant
+            for tag in "$GITHUB_REF_NAME" "sha-$GITHUB_SHA"; do
+              docker tag docker-volume-backups:ci-$variant "$IMAGE_NAME:$tag$suffix-$ARCH"
+              docker push "$IMAGE_NAME:$tag$suffix-$ARCH"
+            done
+          done
 
-  publish-main-manifest:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  publish-manifest:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
     runs-on: ubuntu-latest
-    needs: publish-main-image
+    needs: [lint-test, images]
     steps:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
@@ -114,42 +133,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # main (or dev) and sha-<commit>, for amd64 and arm64.
       - name: Publish manifests
         run: |
           set -euo pipefail
           for suffix in "" -musl; do
-            for tag in main "sha-$GITHUB_SHA"; do
+            for tag in "$GITHUB_REF_NAME" "sha-$GITHUB_SHA"; do
               docker buildx imagetools create \
                 -t "$IMAGE_NAME:$tag$suffix" \
                 "$IMAGE_NAME:$tag$suffix-amd64" \
                 "$IMAGE_NAME:$tag$suffix-arm64"
             done
-          done
-
-  publish-dev-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
-    runs-on: ubuntu-latest
-    needs: lint-test-build
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build, check and push images
-        run: |
-          set -euo pipefail
-          for variant in gnu musl; do
-            suffix=
-            [[ $variant == gnu ]] || suffix=-$variant
-            docker build --provenance=false --build-arg VARIANT=$variant -t "$IMAGE_NAME:dev$suffix" .
-            docker run --rm "$IMAGE_NAME:dev$suffix" --version
-            docker tag "$IMAGE_NAME:dev$suffix" "$IMAGE_NAME:sha-$GITHUB_SHA$suffix"
-            docker push "$IMAGE_NAME:dev$suffix"
-            docker push "$IMAGE_NAME:sha-$GITHUB_SHA$suffix"
           done
