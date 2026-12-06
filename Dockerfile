@@ -7,7 +7,7 @@
 ARG VARIANT=gnu
 
 # A static musl binary, built natively for each target platform.
-FROM rust:1.95.0-alpine AS build-musl
+FROM rust:1.100.1-alpine AS build-musl
 
 WORKDIR /src
 
@@ -33,7 +33,7 @@ RUN set -eux; \
 # Linked against glibc 2.28 by cargo-zigbuild (zig links against that version's symbols, so the binary runs on any
 # glibc from 2.28 on), built natively for each target platform. Debian's loader and the libraries the binary needs go
 # along, at the paths the loader looks in.
-FROM rust:1.95.0-slim-trixie AS build-gnu
+FROM rust:1.100.1-slim-trixie AS build-gnu
 
 # gcc for the build scripts (they run here), perl and make for OpenSSL's build.
 RUN apt-get update \
