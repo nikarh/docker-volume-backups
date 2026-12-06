@@ -50,7 +50,7 @@ jobs:
         run: |
           set -euo pipefail
           for variant in gnu musl; do
-            docker build --build-arg VARIANT=$variant -t docker-volume-backups:ci-$variant .
+            docker build --provenance=false --build-arg VARIANT=$variant -t docker-volume-backups:ci-$variant .
             docker run --rm docker-volume-backups:ci-$variant --version
           done
 
@@ -85,13 +85,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Built natively on a runner of the architecture, so its binary runs before it is pushed.
+      # docker build runs BuildKit, which adds a provenance attestation where Docker uses the containerd image
+      # store; it would show up as an unknown/unknown platform in the published index.
       - name: Build, check and push image
         env:
           VARIANT: ${{ matrix.variant }}
           TAG_SUFFIX: ${{ matrix.suffix }}-${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker build --build-arg VARIANT="$VARIANT" -t "$IMAGE_NAME:main$TAG_SUFFIX" .
+          docker build --provenance=false --build-arg VARIANT="$VARIANT" -t "$IMAGE_NAME:main$TAG_SUFFIX" .
           docker run --rm "$IMAGE_NAME:main$TAG_SUFFIX" --version
           docker tag "$IMAGE_NAME:main$TAG_SUFFIX" "$IMAGE_NAME:sha-$GITHUB_SHA$TAG_SUFFIX"
           docker push "$IMAGE_NAME:main$TAG_SUFFIX"
@@ -145,7 +147,7 @@ jobs:
           for variant in gnu musl; do
             suffix=
             [[ $variant == gnu ]] || suffix=-$variant
-            docker build --build-arg VARIANT=$variant -t "$IMAGE_NAME:dev$suffix" .
+            docker build --provenance=false --build-arg VARIANT=$variant -t "$IMAGE_NAME:dev$suffix" .
             docker run --rm "$IMAGE_NAME:dev$suffix" --version
             docker tag "$IMAGE_NAME:dev$suffix" "$IMAGE_NAME:sha-$GITHUB_SHA$suffix"
             docker push "$IMAGE_NAME:dev$suffix"
