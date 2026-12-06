@@ -140,6 +140,25 @@ The musl build links [mimalloc](https://github.com/microsoft/mimalloc) in place 
 
 `docker build .` builds the glibc image from source, `docker build --build-arg VARIANT=musl .` the musl one.
 
+### Verifying
+
+Every image of `main` and of a release is built by this repository's workflows, which sign a [provenance attestation](https://docs.github.com/en/actions/concepts/security/artifact-attestations) of it (which workflow built it, from which commit) and one of the SBOM of each of its platforms. The GitHub CLI checks them:
+
+```sh
+# Built from this repository by its workflow:
+gh attestation verify oci://ghcr.io/nikarh/docker-volume-backups:latest --repo nikarh/docker-volume-backups
+# The signed SBOMs (one for each platform):
+gh attestation verify oci://ghcr.io/nikarh/docker-volume-backups:latest --repo nikarh/docker-volume-backups \
+  --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[].verificationResult.statement.predicate'
+```
+
+The binary itself lists the crates it is built from ([cargo-auditable](https://github.com/rust-secure-code/cargo-auditable)), so scanners read them from the executable or the image without the SBOM: `cargo audit bin docker-volume-backups`, `syft docker-volume-backups`, `trivy image ghcr.io/nikarh/docker-volume-backups:latest`, `grype ghcr.io/nikarh/docker-volume-backups:latest`. The glibc image also carries Debian's record of the `libc6` package its libraries come from, so scanners match glibc against Debian's advisories; the `-musl` image has nothing but the binary. The images carry BuildKit's SBOM and provenance attestations too:
+
+```sh
+docker buildx imagetools inspect ghcr.io/nikarh/docker-volume-backups:latest --format '{{json .SBOM}}'
+docker buildx imagetools inspect ghcr.io/nikarh/docker-volume-backups:latest --format '{{json .Provenance}}'
+```
+
 ## Docker Compose: local storage
 
 This example backs up two read-only volumes into a writable local backup volume. The container runs as a non-root user, drops all Linux capabilities, disables privilege escalation, runs with a read-only root filesystem, and applies resource limits.

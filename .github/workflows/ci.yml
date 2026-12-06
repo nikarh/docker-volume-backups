@@ -131,7 +131,22 @@ jobs:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
     runs-on: ubuntu-latest
     needs: [lint-test, images]
+    permissions:
+      contents: read
+      packages: write
+      # Signed attestations (Sigstore, through GitHub's OIDC token) of the images.
+      id-token: write
+      attestations: write
     steps:
+      # For the attest-image action and scripts/install-syft.sh.
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Syft
+        run: |
+          scripts/install-syft.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Set up Buildx
         uses: docker/setup-buildx-action@v3
 
@@ -145,6 +160,7 @@ jobs:
       # main (or dev) and sha-<commit>, for amd64 and arm64: one index of each variant under both tags, with the
       # per-architecture images' attestations.
       - name: Publish manifests
+        id: manifests
         run: |
           set -euo pipefail
           for suffix in "" -musl; do
@@ -152,4 +168,23 @@ jobs:
               -t "$IMAGE_NAME:$GITHUB_REF_NAME$suffix" -t "$IMAGE_NAME:sha-$GITHUB_SHA$suffix" \
               "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-amd64" \
               "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-arm64"
+            variant=gnu
+            [[ -z $suffix ]] || variant=musl
+            digest=$(docker buildx imagetools inspect "$IMAGE_NAME:sha-$GITHUB_SHA$suffix" --format '{{.Manifest.Digest}}')
+            echo "$variant-digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "Pushed \`$IMAGE_NAME\` ($variant), digest \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
           done
+
+      # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks an image was built here.
+      # The provenance of each variant's index and the SBOM of each of its platforms, pushed to the registry too.
+      - name: Attest the glibc image
+        uses: ./.github/actions/attest-image
+        with:
+          image: ${{ env.IMAGE_NAME }}
+          digest: ${{ steps.manifests.outputs.gnu-digest }}
+
+      - name: Attest the musl image
+        uses: ./.github/actions/attest-image
+        with:
+          image: ${{ env.IMAGE_NAME }}
+          digest: ${{ steps.manifests.outputs.musl-digest }}

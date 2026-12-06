@@ -1,0 +1,56 @@
+name: Attest an image
+description: >-
+  Signs GitHub attestations (Sigstore, through GitHub's OIDC token) of a multi-architecture image's index: its
+  provenance, and the SBOM of each platform's image (an SBOM covers one platform), made here by Syft. They are pushed
+  to the registry too. The job needs id-token: write, attestations: write and packages: write, a login to the registry,
+  and Syft on PATH.
+inputs:
+  image:
+    description: The image's name without a tag, e.g. ghcr.io/nikarh/docker-volume-backups
+    required: true
+  digest:
+    description: The digest of the index to attest
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Make the SBOM of each platform's image
+      id: sbom
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        DIGEST: ${{ inputs.digest }}
+      run: |
+        set -euo pipefail
+        dir=$(mktemp -d -p "$RUNNER_TEMP" sbom.XXXXXX)
+        for platform in amd64 arm64; do
+          SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q --platform "linux/$platform" "registry:$IMAGE@$DIGEST" \
+            -o "spdx-json=$dir/$platform.spdx.json"
+          jq -e '[.packages[] | select(.name == "docker-volume-backups")] | length == 1' "$dir/$platform.spdx.json" \
+            > /dev/null || { echo "the $platform SBOM of $IMAGE@$DIGEST doesn't list the crate" >&2; exit 1; }
+        done
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+    - name: Attest the provenance
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-name: ${{ inputs.image }}
+        subject-digest: ${{ inputs.digest }}
+        push-to-registry: true
+        # Storage records are for repositories of organizations only.
+        create-storage-record: false
+    - name: Attest the SBOM (amd64)
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-name: ${{ inputs.image }}
+        subject-digest: ${{ inputs.digest }}
+        sbom-path: ${{ steps.sbom.outputs.dir }}/amd64.spdx.json
+        push-to-registry: true
+        create-storage-record: false
+    - name: Attest the SBOM (arm64)
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      with:
+        subject-name: ${{ inputs.image }}
+        subject-digest: ${{ inputs.digest }}
+        sbom-path: ${{ steps.sbom.outputs.dir }}/arm64.spdx.json
+        push-to-registry: true
+        create-storage-record: false
