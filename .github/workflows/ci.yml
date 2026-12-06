@@ -45,29 +45,37 @@ jobs:
       - name: Build release
         run: cargo build --locked --release
 
-      - name: Build container image
-        run: docker build -t docker-volume-backups:ci .
+      # Both images build on the runner, and their binaries run: a missing library fails here, not where they run.
+      - name: Build container images
+        run: |
+          set -euo pipefail
+          for variant in gnu musl; do
+            docker build --build-arg VARIANT=$variant -t docker-volume-backups:ci-$variant .
+            docker run --rm docker-volume-backups:ci-$variant --version
+          done
 
+  # The plain tags are the binary linked against glibc, the same tags with -musl the static musl binary.
   publish-main-image:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
+        arch: [amd64, arm64]
+        variant: [gnu, musl]
         include:
           - arch: amd64
-            platform: linux/amd64
             runner: ubuntu-latest
           - arch: arm64
-            platform: linux/arm64/v8
             runner: ubuntu-24.04-arm
+          - variant: gnu
+            suffix: ""
+          - variant: musl
+            suffix: -musl
     runs-on: ${{ matrix.runner }}
     needs: lint-test-build
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -76,15 +84,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:main-${{ matrix.arch }}
-            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}-${{ matrix.arch }}
+      # Built natively on a runner of the architecture, so its binary runs before it is pushed.
+      - name: Build, check and push image
+        env:
+          VARIANT: ${{ matrix.variant }}
+          TAG_SUFFIX: ${{ matrix.suffix }}-${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker build --build-arg VARIANT="$VARIANT" -t "$IMAGE_NAME:main$TAG_SUFFIX" .
+          docker run --rm "$IMAGE_NAME:main$TAG_SUFFIX" --version
+          docker tag "$IMAGE_NAME:main$TAG_SUFFIX" "$IMAGE_NAME:sha-$GITHUB_SHA$TAG_SUFFIX"
+          docker push "$IMAGE_NAME:main$TAG_SUFFIX"
+          docker push "$IMAGE_NAME:sha-$GITHUB_SHA$TAG_SUFFIX"
 
   publish-main-manifest:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -101,16 +112,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish manifest
+      - name: Publish manifests
         run: |
-          docker buildx imagetools create \
-            -t "$IMAGE_NAME:main" \
-            "$IMAGE_NAME:main-amd64" \
-            "$IMAGE_NAME:main-arm64"
-          docker buildx imagetools create \
-            -t "$IMAGE_NAME:sha-${{ github.sha }}" \
-            "$IMAGE_NAME:sha-${{ github.sha }}-amd64" \
-            "$IMAGE_NAME:sha-${{ github.sha }}-arm64"
+          set -euo pipefail
+          for suffix in "" -musl; do
+            for tag in main "sha-$GITHUB_SHA"; do
+              docker buildx imagetools create \
+                -t "$IMAGE_NAME:$tag$suffix" \
+                "$IMAGE_NAME:$tag$suffix-amd64" \
+                "$IMAGE_NAME:$tag$suffix-arm64"
+            done
+          done
 
   publish-dev-image:
     if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
@@ -120,9 +132,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
-
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -130,12 +139,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:dev
-            ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
+      - name: Build, check and push images
+        run: |
+          set -euo pipefail
+          for variant in gnu musl; do
+            suffix=
+            [[ $variant == gnu ]] || suffix=-$variant
+            docker build --build-arg VARIANT=$variant -t "$IMAGE_NAME:dev$suffix" .
+            docker run --rm "$IMAGE_NAME:dev$suffix" --version
+            docker tag "$IMAGE_NAME:dev$suffix" "$IMAGE_NAME:sha-$GITHUB_SHA$suffix"
+            docker push "$IMAGE_NAME:dev$suffix"
+            docker push "$IMAGE_NAME:sha-$GITHUB_SHA$suffix"
+          done
