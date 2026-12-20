@@ -1,15 +1,15 @@
 version: 2
+# Every update waits a week after its release before it's proposed (cooldown): a compromised release of an action, a
+# crate or an image is usually found and pulled within days. Security updates don't wait.
 updates:
   - package-ecosystem: "github-actions"
-    # The workflows, and the actions of this repository they use.
-    directories: ["/", "/.github/actions/*"]
+    directory: "/"
     rebase-strategy: "auto"
     schedule:
       interval: "weekly"
     groups:
       github-actions:
         patterns: ["*"]
-    # A new action release waits a week before it's proposed: bad releases are usually pulled by then.
     cooldown:
       default-days: 7
   - package-ecosystem: "cargo"
@@ -17,6 +17,8 @@ updates:
     rebase-strategy: "auto"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     allow:
       # Also bump transitive dependencies in Cargo.lock.
       - dependency-type: "all"
@@ -29,6 +31,8 @@ updates:
     rebase-strategy: "auto"
     schedule:
       interval: "weekly"
+    cooldown:
+      default-days: 7
     groups:
       docker:
         patterns: ["*"]
