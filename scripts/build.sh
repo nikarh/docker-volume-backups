@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the binary of one image variant for this machine's architecture with cargo-zigbuild (on CI's runners, from
-# their build cache), checks it and lays out the image's files in ci-rootfs/<variant>/ for Dockerfile.ci:
+# their build cache), checks it and lays out the image's files for Dockerfile.ci (scripts/ci-rootfs.sh):
 #
 #   gnu   linked against glibc 2.28 (it runs on any glibc from 2.28 on): no newer glibc symbol, and no library but
 #         glibc's own, which Dockerfile.ci copies from Debian.
@@ -45,10 +45,4 @@ else
   grep -qa 'mimalloc: ' "${binary}" || fail "has no mimalloc"
 fi
 
-root=ci-rootfs/${variant}
-rm -rf "${root}"
-mkdir -p "${root}"
-install -m 0755 "${binary}" "${root}/docker-volume-backups"
-# Mount point for SCRATCH_DIR. A new named volume mounted here copies this mode, so it is writable whichever user the
-# container runs as.
-mkdir -m 1777 "${root}/scratch"
+scripts/ci-rootfs.sh "${binary}" "${arch}" "${variant}"

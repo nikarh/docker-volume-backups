@@ -1,5 +1,8 @@
 name: ci
 
+# Format, lints, tests and dependency checks (lint-test), then the images: built and checked on every run (the images
+# workflow), and published from main and dev.
+
 on:
   pull_request:
   push:
@@ -15,9 +18,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  IMAGE_NAME: ghcr.io/nikarh/docker-volume-backups
-
 jobs:
   lint-test:
     runs-on: ubuntu-24.04
@@ -25,6 +25,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Every action pinned to a commit and allowed in .github/allowed-actions.txt.
       - name: Check actions
@@ -47,166 +49,28 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
+      # cargo-deny's release binary, at the version scripts/install-ci-tools.sh pins, checksum verified.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
-        with:
-          tool: cargo-deny
-
-      - name: Cargo deny
-        run: cargo deny check
-
-  # Both images of each architecture, on a runner of that architecture: the binaries are built on the runner with
-  # cargo-zigbuild from a build cache (scripts/build.sh, which checks them), Dockerfile.ci wraps them, and each image
-  # runs before it is pushed, so a missing library fails here, not where it runs. Runs on main and dev push them
-  # under per-architecture tags, which publish-manifest joins. The plain tags are the binary linked against glibc, the
-  # same tags with -musl the static musl binary.
-  images:
-    name: images (${{ matrix.arch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      # Pushes from main and dev.
-      packages: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - name: Install zig, cargo-zigbuild, cargo-auditable and Syft
-        run: |
-          scripts/install-zig.sh "$RUNNER_TEMP/zig" "$RUNNER_TEMP/zig-bin"
-          scripts/install-syft.sh "$RUNNER_TEMP/zig-bin"
-          echo "$RUNNER_TEMP/zig-bin" >> "$GITHUB_PATH"
-
-      # The release workflow's image jobs share it (rust-cache adds the runner's architecture to the key).
-      # cargo-zigbuild's linker wrappers are in every crate's fingerprint, so a change of zig or cargo-zigbuild starts a
-      # new cache. Saved only from main: a pull request's copy would crowd main's out of the repository's cache.
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: images-${{ hashFiles('scripts/install-zig.sh', 'scripts/build.sh') }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build the binaries
-        run: |
-          set -euo pipefail
-          scripts/build.sh gnu
-          scripts/build.sh musl
-
-      # Local test builds, without attestations (docker build adds a provenance attestation where Docker uses the
-      # containerd image store): what is pushed is built again below, with them.
-      - name: Build and run the images
-        run: |
-          set -euo pipefail
-          for variant in gnu musl; do
-            docker build --provenance=false -f Dockerfile.ci --build-arg VARIANT=$variant \
-              -t docker-volume-backups:ci-$variant .
-            docker run --rm docker-volume-backups:ci-$variant --version
-            # Scanners see the crates in the binary, and the glibc one's libc6 package.
-            sbom=$(SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q "docker:docker-volume-backups:ci-$variant" -o json)
-            jq -e 'any(.artifacts[]; .name == "docker-volume-backups" and .type == "rust-crate")' <<<"$sbom" > /dev/null
-            [[ $variant != gnu ]] || jq -e 'any(.artifacts[]; .name == "libc6" and .type == "deb")' <<<"$sbom" > /dev/null
-          done
-
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # With BuildKit's attestations of the image: an SBOM (its Syft scan of the image, which reads the crates in the
-      # binary and, in the glibc one, the libc6 package) and SLSA provenance. Its max mode records the build's arguments
-      # and the Dockerfile: only VARIANT, nothing secret. They need a builder of the docker-container driver, and show
-      # as an unknown/unknown platform in the index; publish-manifest carries them over into the joined one.
-      - name: Push the images
-        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          docker buildx create --name attest --driver docker-container > /dev/null
-          for variant in gnu musl; do
-            suffix=
-            [[ $variant == gnu ]] || suffix=-$variant
-            docker buildx build --builder attest --sbom=true --provenance=mode=max -f Dockerfile.ci \
-              --build-arg "VARIANT=$variant" --platform "linux/$ARCH" --push \
-              -t "$IMAGE_NAME:$GITHUB_REF_NAME$suffix-$ARCH" -t "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-$ARCH" .
-          done
-
-  publish-manifest:
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    needs: [lint-test, images]
-    permissions:
-      contents: read
-      packages: write
-      # Signed attestations (Sigstore, through GitHub's OIDC token) of the images.
-      id-token: write
-      attestations: write
-    steps:
-      # For the attest-image action and scripts/install-syft.sh.
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Syft
-        run: |
-          scripts/install-syft.sh "$RUNNER_TEMP/bin"
+          scripts/install-ci-tools.sh "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Licenses, advisories, banned crates and sources, of every feature's dependencies.
+      - name: Cargo deny
+        run: cargo deny --all-features check
 
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # main (or dev) and sha-<commit>, for amd64 and arm64: one index of each variant under both tags, with the
-      # per-architecture images' attestations.
-      - name: Publish manifests
-        id: manifests
-        run: |
-          set -euo pipefail
-          for suffix in "" -musl; do
-            docker buildx imagetools create \
-              -t "$IMAGE_NAME:$GITHUB_REF_NAME$suffix" -t "$IMAGE_NAME:sha-$GITHUB_SHA$suffix" \
-              "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-amd64" \
-              "$IMAGE_NAME:sha-$GITHUB_SHA$suffix-arm64"
-            variant=gnu
-            [[ -z $suffix ]] || variant=musl
-            digest=$(docker buildx imagetools inspect "$IMAGE_NAME:sha-$GITHUB_SHA$suffix" --format '{{.Manifest.Digest}}')
-            echo "$variant-digest=$digest" >> "$GITHUB_OUTPUT"
-            echo "Pushed \`$IMAGE_NAME\` ($variant), digest \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-      # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks an image was built here.
-      # The provenance of each variant's index and the SBOM of each of its platforms, pushed to the registry too.
-      - name: Attest the glibc image
-        uses: ./.github/actions/attest-image
-        with:
-          image: ${{ env.IMAGE_NAME }}
-          digest: ${{ steps.manifests.outputs.gnu-digest }}
-
-      - name: Attest the musl image
-        uses: ./.github/actions/attest-image
-        with:
-          image: ${{ env.IMAGE_NAME }}
-          digest: ${{ steps.manifests.outputs.musl-digest }}
+  # The images: built and checked on every run, and published from main and dev (as main or dev, and sha-<commit>)
+  # once lint-test has passed.
+  images:
+    needs: lint-test
+    uses: ./.github/workflows/images.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    with:
+      ref: ${{ github.sha }}
+      push: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+      branch: ${{ github.ref_name }}
+      tags: ${{ github.ref_name }} sha-${{ github.sha }}

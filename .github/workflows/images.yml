@@ -1,0 +1,342 @@
+name: images
+
+# Builds and checks the images, and when asked publishes them: ghcr.io/nikarh/docker-volume-backups for amd64 and
+# arm64, under the tags given (main or dev and sha-<commit> from CI, the version's tags from the release workflow). The
+# plain tags are the binary linked against glibc, the same tags with -musl the static musl binary. Each image gets a
+# signed provenance attestation and one of the SBOM of each platform.
+#
+# Each job holds one thing at most, so that the tools a build runs (cargo and its build scripts, zig, Syft, BuildKit)
+# never meet a credential:
+#
+# - build, image-build: build and check, with a read-only token and no secrets.
+# - gate: the commit must be on the branch it is published from.
+# - image-push: packages: write, running only skopeo (the runner's) on the images image-build made.
+# - attest-image: GitHub's OIDC token for the attestations, running only actions/attest.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to build
+        type: string
+        required: true
+      push:
+        description: Publish the images (otherwise only build and check them)
+        type: boolean
+        default: false
+      branch:
+        description: The branch the commit must be on to be published
+        type: string
+        default: main
+      tags:
+        description: The tags to publish, separated by spaces
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # ghcr.io/nikarh/docker-volume-backups
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  # Both images of each architecture, on a runner of that architecture: the binaries are built on the runner with
+  # cargo-zigbuild from a build cache (scripts/build.sh, which checks them), Dockerfile.ci wraps them, and each image
+  # runs, so a missing library fails here, not where it runs.
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Install zig, cargo-zigbuild, cargo-auditable and Syft
+        run: |
+          scripts/install-zig.sh "$RUNNER_TEMP/zig" "$RUNNER_TEMP/zig-bin"
+          scripts/install-syft.sh "$RUNNER_TEMP/zig-bin"
+          echo "$RUNNER_TEMP/zig-bin" >> "$GITHUB_PATH"
+
+      # rust-cache adds the runner's architecture to the key. cargo-zigbuild's linker wrappers are in every crate's
+      # fingerprint, so a change of zig or cargo-zigbuild starts a new cache. Saved only from main: a pull request's
+      # copy would crowd main's out of the repository's cache.
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: images-${{ hashFiles('scripts/install-zig.sh', 'scripts/build.sh') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the binaries
+        run: |
+          set -euo pipefail
+          scripts/build.sh gnu
+          scripts/build.sh musl
+
+      # Local test builds, without attestations (docker build adds a provenance attestation where Docker uses the
+      # containerd image store): what is published is built again by image-build, with them.
+      - name: Build and run the images
+        run: |
+          set -euo pipefail
+          for variant in gnu musl; do
+            docker build --provenance=false -f Dockerfile.ci --build-arg VARIANT=$variant \
+              -t docker-volume-backups:ci-$variant .
+            docker run --rm docker-volume-backups:ci-$variant --version
+            # Scanners see the crates in the binary, and the glibc one's libc6 package.
+            sbom=$(SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q "docker:docker-volume-backups:ci-$variant" -o json)
+            jq -e 'any(.artifacts[]; .name == "docker-volume-backups" and .type == "rust-crate")' <<<"$sbom" > /dev/null
+            [[ $variant != gnu ]] || jq -e 'any(.artifacts[]; .name == "libc6" and .type == "deb")' <<<"$sbom" > /dev/null
+          done
+
+      - name: Hand over the binaries
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          for variant in gnu musl; do
+            install -D "target/$arch-unknown-linux-$variant/release/docker-volume-backups" \
+              "binaries/docker-volume-backups-$arch-$variant"
+          done
+
+      - name: Upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: binaries/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Only what went through the branch's checks is published.
+  gate:
+    name: Check the commit
+    if: inputs.push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The commit is on the branch
+        env:
+          COMMIT: ${{ inputs.ref }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          git fetch origin "$BRANCH"
+          if ! git merge-base --is-ancestor "$COMMIT" "origin/$BRANCH"; then
+            echo "::error::$COMMIT is not on $BRANCH: only commits of $BRANCH are published from it"
+            exit 1
+          fi
+
+  # Both images (glibc and musl, each for amd64 and arm64) as OCI archives, with an SBOM of each platform. Also when
+  # nothing is published: what a pull request changes in Dockerfile.ci (or Dependabot in its base image) is built as it
+  # would be published.
+  image-build:
+    name: Image
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      gnu-digest: ${{ steps.build.outputs.gnu-digest }}
+      musl-digest: ${{ steps.build.outputs.musl-digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Install Syft
+        run: |
+          scripts/install-syft.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: binaries
+      - name: Lay out the files of each platform and variant
+        run: |
+          set -euo pipefail
+          for arch in x86_64 aarch64; do
+            for variant in gnu musl; do
+              scripts/ci-rootfs.sh "binaries/docker-volume-backups-$arch-$variant" $arch $variant
+            done
+          done
+      - name: Build the images (amd64 and arm64)
+        id: build
+        env:
+          COMMIT: ${{ inputs.ref }}
+          # A build that isn't published (a pull request's) is named after its commit.
+          TAGS: ${{ inputs.push && inputs.tags || format('sha-{0}', inputs.ref) }}
+        run: |
+          set -euo pipefail
+          read -ra tags <<<"$TAGS"
+          (( ${#tags[@]} )) || { echo "::error::no tags to publish"; exit 1; }
+          for tag in "${tags[@]}"; do
+            [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || { echo "::error::not a tag: $tag"; exit 1; }
+          done
+          version=$("$GITHUB_WORKSPACE/ci-rootfs/amd64-musl/docker-volume-backups" --version | cut -d' ' -f2)
+          mkdir -p "$RUNNER_TEMP/image"
+          cd "$RUNNER_TEMP/image"
+          printf '%s\n' "${tags[@]}" > tags
+          docker buildx create --use --driver docker-container > /dev/null
+          labels=(--label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$COMMIT")
+          for variant in gnu musl; do
+            suffix=
+            [[ $variant == gnu ]] || suffix=-$variant
+            # With BuildKit's attestations of each platform: an SBOM (its Syft scan of the image, which reads the
+            # crates in the binary and, in the glibc one, the libc6 package) and SLSA provenance. Its max mode records
+            # the build's arguments and the Dockerfile: VARIANT and the labels above, nothing secret. They show as
+            # unknown/unknown platforms in the index.
+            docker buildx build --sbom=true --provenance=mode=max -f "$GITHUB_WORKSPACE/Dockerfile.ci" \
+              --build-arg VARIANT=$variant --platform linux/amd64,linux/arm64 "${labels[@]}" \
+              --output "type=oci,dest=docker-volume-backups-$variant.tar" "$GITHUB_WORKSPACE"
+            # The index of both platforms: what is pushed, under the same digest (image-push checks it).
+            digest=$(tar -xOf "docker-volume-backups-$variant.tar" index.json | jq -r '.manifests[0].digest')
+            echo "$variant-digest=$digest" >> "$GITHUB_OUTPUT"
+            echo "$digest" > "docker-volume-backups-$variant.digest"
+            # The SBOM of each platform's image, for the signed attestations (attest-image).
+            for platform in amd64 arm64; do
+              skopeo copy -q --override-os linux --override-arch $platform \
+                "oci-archive:docker-volume-backups-$variant.tar" "docker-archive:$RUNNER_TEMP/$variant-$platform.tar"
+              SYFT_CHECK_FOR_APP_UPDATE=false syft scan -q "docker-archive:$RUNNER_TEMP/$variant-$platform.tar" \
+                --source-name "$IMAGE" --source-version "${tags[0]}${suffix}-$platform" \
+                -o "spdx-json=sbom-$variant-$platform.spdx.json"
+              rm "$RUNNER_TEMP/$variant-$platform.tar"
+              jq -e '[.packages[] | select(.name == "docker-volume-backups")] | length == 1' \
+                "sbom-$variant-$platform.spdx.json" > /dev/null
+            done
+          done
+          ls -l
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oci-images
+          path: ${{ runner.temp }}/image
+          if-no-files-found: error
+          retention-days: 1
+
+  # Pushes the OCI archives as they are (same digests, BuildKit's attestations included), under each tag: glibc under
+  # the plain tags, musl under the same with -musl.
+  image-push:
+    name: Push the images
+    needs: [gate, image-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oci-images
+          path: image
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export REGISTRY_AUTH_FILE="$RUNNER_TEMP/auth.json"
+          skopeo login -u "$GITHUB_ACTOR" --password-stdin ghcr.io <<<"$GH_TOKEN"
+          mapfile -t tags < image/tags
+          for variant in gnu musl; do
+            suffix=
+            [[ $variant == gnu ]] || suffix=-$variant
+            digest=$(cat "image/docker-volume-backups-$variant.digest")
+            for tag in "${tags[@]}"; do
+              [[ $tag =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+              skopeo copy -q --all --preserve-digests "oci-archive:image/docker-volume-backups-$variant.tar" \
+                "docker://$IMAGE:$tag$suffix"
+              pushed=$(skopeo inspect --raw "docker://$IMAGE:$tag$suffix" | sha256sum | cut -d' ' -f1)
+              if [[ "sha256:$pushed" != "$digest" ]]; then
+                echo "::error::$IMAGE:$tag$suffix is sha256:$pushed, not the built $digest"
+                exit 1
+              fi
+            done
+            echo "Pushed \`$IMAGE\` ($variant): ${tags[*]/%/$suffix}, digest \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+            echo >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  # Signed with GitHub's Sigstore identity of this workflow: `gh attestation verify` checks an image was built here.
+  # Provenance of each image (the index of both platforms) and the SBOM of each platform, also pushed to the registry.
+  attest-image:
+    name: Attest the images
+    needs: [image-build, image-push]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oci-images
+          path: image
+      # actions/attest pushes the attestations with docker's credentials.
+      - name: Log in to the registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+      - name: Attest the provenance of the glibc image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.gnu-digest }}
+          push-to-registry: true
+          # Storage records are for repositories of organizations only.
+          create-storage-record: false
+      - name: Attest the SBOM of the glibc image (amd64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.gnu-digest }}
+          sbom-path: image/sbom-gnu-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the glibc image (arm64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.gnu-digest }}
+          sbom-path: image/sbom-gnu-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the provenance of the musl image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.musl-digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the musl image (amd64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.musl-digest }}
+          sbom-path: image/sbom-musl-amd64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest the SBOM of the musl image (arm64)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-build.outputs.musl-digest }}
+          sbom-path: image/sbom-musl-arm64.spdx.json
+          push-to-registry: true
+          create-storage-record: false
