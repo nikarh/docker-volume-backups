@@ -39,8 +39,8 @@ jobs:
           # must be green too). Keep them the same as the required checks of a main branch ruleset.
           REQUIRED_CHECKS: |
             lint-test
-            images (amd64)
-            images (arm64)
+            images / build (amd64)
+            images / build (arm64)
             dependency-review
         run: |
           set -euo pipefail

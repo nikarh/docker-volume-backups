@@ -1,6 +1,7 @@
 # The images CI publishes, from the binaries scripts/build.sh has built on the runner (with a build cache): rebuilding
 # inside Docker would compile everything from scratch on every run. The Dockerfile next to this one builds the same
-# images from source. ci-rootfs/<gnu|musl>/ holds each variant's files: the binary and /scratch (mode 1777).
+# images from source. ci-rootfs/<amd64|arm64>-<gnu|musl>/ holds each platform's and variant's files: the binary and
+# /scratch (mode 1777), laid out by scripts/ci-rootfs.sh.
 #
 # VARIANT=gnu (the default): the binary linked against glibc 2.28, with glibc's loader and the libraries it needs
 # from Debian, and Debian's record of the libc6 package they're from. VARIANT=musl: the static musl binary alone,
@@ -43,8 +44,9 @@ FROM scratch AS musl
 
 FROM ${VARIANT}
 ARG VARIANT
+ARG TARGETARCH
 # Copying the directory's contents keeps the mode of /scratch, which copying /scratch itself would not.
-COPY ci-rootfs/${VARIANT}/ /
+COPY ci-rootfs/${TARGETARCH}-${VARIANT}/ /
 USER 65532:65532
 ENTRYPOINT ["/docker-volume-backups"]
 CMD ["schedule"]
