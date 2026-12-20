@@ -73,4 +73,5 @@ jobs:
       ref: ${{ github.sha }}
       push: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
       branch: ${{ github.ref_name }}
-      tags: ${{ github.ref_name }} sha-${{ github.sha }}
+      # None for a pull request: its build is named after its commit, and not published.
+      tags: ${{ github.event_name != 'pull_request' && format('{0} sha-{1}', github.ref_name, github.sha) || '' }}
