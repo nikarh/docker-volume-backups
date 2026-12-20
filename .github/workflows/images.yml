@@ -181,8 +181,8 @@ jobs:
         id: build
         env:
           COMMIT: ${{ inputs.ref }}
-          # A pull request's build has no tags of its own: it is named after its commit.
-          TAGS: ${{ inputs.tags || format('sha-{0}', inputs.ref) }}
+          # A build that isn't published (a pull request's) is named after its commit.
+          TAGS: ${{ inputs.push && inputs.tags || format('sha-{0}', inputs.ref) }}
         run: |
           set -euo pipefail
           read -ra tags <<<"$TAGS"
